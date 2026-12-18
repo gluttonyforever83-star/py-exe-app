@@ -13,6 +13,7 @@ import os
 import platform
 import queue
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -24,6 +25,7 @@ import urllib.request
 import zipfile
 from datetime import datetime
 from pathlib import Path
+from tkinter import filedialog
 
 try:
     import customtkinter as ctk
@@ -64,7 +66,10 @@ PROVIDERS = {
     "Другое": (None, None),
 }
 
-DEFAULT_CFG = {"api_key": "", "base_url": "https://api.deepseek.com", "model": "deepseek-chat", "verified": False}
+DEFAULT_CFG = {"api_key": "", "base_url": "https://api.deepseek.com", "model": "", "verified": False, "no_ai": False}
+
+WARNING_SHORT = "Вы действуете на свой риск: возможна потеря данных и «кирпич». Не прошивайте основной телефон."
+DNG = "#7f1d1d"
 
 WARNING_TEXT = (
     "ВНИМАНИЕ! Вы должны подтвердить согласие на то, чтобы ИИ управлял вашим ПК и файлами, "
@@ -359,6 +364,36 @@ def explain(e):
     return "%s\n\nДетали: %s" % (human, s[:400])
 
 
+def find_working_model(client, url, saved, messages, max_tokens=300, skip=()):
+    """Подбирает рабочую модель автоматически. Возвращает (модель, ответ, ошибка)."""
+    ids = []
+    try:
+        ids = [m.id for m in client.models.list().data]
+    except Exception:
+        pass
+    ids = [i.split("/", 1)[1] if i.startswith("models/") else i for i in ids]
+    u = url.lower()
+    hints = [v for k, v in (("deepseek", "deepseek-chat"), ("openai.com", "gpt-4o-mini"),
+                            ("openrouter", "deepseek/deepseek-chat"),
+                            ("generativelanguage", "gemini-2.0-flash")) if k in u]
+    hints = [h for h in hints if not ids or h in ids]
+    bad = re.compile(r"embed|whisper|tts|dall|image|moderation|audio|realtime|rerank|transcribe|guard", re.I)
+    cands = []
+    for m in [saved] + hints + [i for i in ids if not bad.search(i)][:8]:
+        if m and m not in cands and m not in skip:
+            cands.append(m)
+    last = None
+    for m in cands[:8]:
+        try:
+            r = client.chat.completions.create(model=m, messages=messages, max_tokens=max_tokens)
+            return m, (r.choices[0].message.content or "").strip(), None
+        except Exception as e:
+            last = e
+            if type(e).__name__ not in ("BadRequestError", "NotFoundError", "UnprocessableEntityError"):
+                return None, "", e
+    return None, "", last or RuntimeError("Не удалось подобрать модель: сервер не вернул список моделей.")
+
+
 def _tool(name, desc, props=None, req=None):
     return {"type": "function", "function": {"name": name, "description": desc,
             "parameters": {"type": "object", "properties": props or {}, "required": req or []}}}
@@ -456,6 +491,9 @@ class App(ctk.CTk):
         self.use_tools = True
         self.busy = False
         self.stop = False
+        self._redetected = False
+        self.fl_busy = False
+        self.fl_proc = None
         self.q = queue.Queue()
         self.st = {}
 
@@ -465,7 +503,10 @@ class App(ctk.CTk):
         if self.cfg.get("api_key") and self.cfg.get("verified"):
             self.client = self._make_client(self.cfg)
             self._show_main()
-            self.add_msg("sys", "Готов к работе. Модель: %s · %s" % (self.cfg["model"], self.cfg["base_url"]))
+            self.add_msg("sys", "Готов к работе · %s" % self.cfg["base_url"])
+        elif self.cfg.get("no_ai"):
+            self._show_main()
+            self.add_msg("sys", "Режим без ИИ. Откройте вкладку «Прошивка» или подключите API в «Настройках API».")
         else:
             self._show_setup()
 
@@ -507,45 +548,43 @@ class App(ctk.CTk):
         ctk.CTkLabel(inner, text="Base URL", font=self.f_small, text_color=MUTE, anchor="w").pack(fill="x")
         self.e_url = ctk.CTkEntry(inner, width=400, height=38, corner_radius=10, fg_color=PANEL2, border_color=BORDER)
         self.e_url.pack(fill="x", pady=(3, 12))
-        ctk.CTkLabel(inner, text="Model Name", font=self.f_small, text_color=MUTE, anchor="w").pack(fill="x")
-        self.e_model = ctk.CTkEntry(inner, width=400, height=38, corner_radius=10, fg_color=PANEL2, border_color=BORDER)
-        self.e_model.pack(fill="x", pady=(3, 8))
+        ctk.CTkLabel(inner, text="Модель подбирается автоматически.", font=self.f_small, text_color=MUTE,
+                     anchor="w").pack(fill="x", pady=(0, 4))
 
         self.setup_err = ctk.CTkLabel(inner, text="", text_color=RED, wraplength=400, justify="left", anchor="w", font=self.f_small)
         self.setup_err.pack(fill="x", pady=(4, 4))
         self.btn_save = ctk.CTkButton(inner, text="Сохранить и проверить", height=40, corner_radius=10,
                                       fg_color=ACC_D, hover_color=ACC, font=self.f_bold, command=self._on_save)
         self.btn_save.pack(fill="x", pady=(4, 0))
+        self.btn_skip = ctk.CTkButton(inner, text="Продолжить без ИИ (ручная прошивка)", height=36, corner_radius=10,
+                                      fg_color=PANEL2, hover_color=BORDER, font=self.f_ui, command=self._on_skip)
+        self.btn_skip.pack(fill="x", pady=(8, 0))
         self.btn_back = ctk.CTkButton(inner, text="Назад", height=32, fg_color="transparent", hover_color=PANEL2,
                                       text_color=MUTE, command=self._show_main)
         self.btn_back_visible = False
 
     def _on_provider(self, name):
-        url, model = PROVIDERS[name]
+        url = PROVIDERS[name][0]
         if url:
             self.e_url.delete(0, "end"); self.e_url.insert(0, url)
-            self.e_model.delete(0, "end"); self.e_model.insert(0, model)
 
     def _show_setup(self):
         self.main.pack_forget()
         self.setup.pack(fill="both", expand=True)
-        for e, v in ((self.e_key, self.cfg.get("api_key", "")), (self.e_url, self.cfg.get("base_url", "")),
-                     (self.e_model, self.cfg.get("model", ""))):
+        for e, v in ((self.e_key, self.cfg.get("api_key", "")), (self.e_url, self.cfg.get("base_url", ""))):
             e.delete(0, "end"); e.insert(0, v)
         self.setup_err.configure(text="")
-        if self.cfg.get("verified") and not self.btn_back_visible:
+        if (self.cfg.get("verified") or self.cfg.get("no_ai")) and not self.btn_back_visible:
             self.btn_back.pack(fill="x", pady=(8, 0)); self.btn_back_visible = True
 
     def _on_save(self):
-        key, url, model = self.e_key.get().strip(), self.e_url.get().strip(), self.e_model.get().strip()
+        key, url = self.e_key.get().strip(), self.e_url.get().strip()
         if not key:
             self.setup_err.configure(text="Введите API Key."); return
         if not url.startswith(("http://", "https://")):
             self.setup_err.configure(text="Base URL должен начинаться с http:// или https://"); return
-        if not model:
-            self.setup_err.configure(text="Введите имя модели."); return
         self.cfg.update(api_key=key, base_url=url.rstrip("/") if "generativelanguage" not in url else url,
-                        model=model, verified=False)
+                        verified=False)
         save_cfg(self.cfg)
         self.setup_err.configure(text="", text_color=MUTE)
         self.setup_err.configure(text="Проверяю подключение…")
@@ -555,15 +594,23 @@ class App(ctk.CTk):
     def _test_api(self, cfg):
         try:
             client = self._make_client(cfg)
-            r = client.chat.completions.create(
-                model=cfg["model"], max_tokens=300,
-                messages=[{"role": "system", "content": "Ты — локальный ИИ-ассистент по ПК, Android, ADB и Fastboot."},
-                          {"role": "user", "content": "Это тестовый запрос. Ответь коротким приветствием (1–2 предложения): "
-                                                      "API подключён корректно и ты готов к работе."}])
-            text = (r.choices[0].message.content or "").strip() or "API подключён корректно. Я готов к работе!"
-            self.ui("setup_ok", client, text)
+            msgs = [{"role": "system", "content": "Ты — локальный ИИ-ассистент по ПК, Android, ADB и Fastboot."},
+                    {"role": "user", "content": "Это тестовый запрос. Ответь коротким приветствием (1–2 предложения): "
+                                                "API подключён корректно и ты готов к работе."}]
+            model, text, err = find_working_model(client, cfg["base_url"], cfg.get("model", ""), msgs, 300)
+            if err or not model:
+                self.ui("setup_err", explain(err))
+                return
+            self.ui("setup_ok", client, text or "API подключён корректно. Я готов к работе!", model)
         except Exception as e:
             self.ui("setup_err", explain(e))
+
+    def _on_skip(self):
+        self.cfg.update(no_ai=True, verified=False)
+        save_cfg(self.cfg)
+        self.client = None
+        self._show_main()
+        self.add_msg("sys", "Режим без ИИ: используйте вкладку «Прошивка». Подключить ИИ можно позже в «Настройках API».")
 
     # ── главный экран ──
     def _build_main(self):
@@ -616,19 +663,28 @@ class App(ctk.CTk):
 
         right = ctk.CTkFrame(self.main, fg_color=BG)
         right.grid(row=0, column=1, sticky="nsew")
-        right.grid_rowconfigure(1, weight=1)
+        right.grid_rowconfigure(0, weight=1)
         right.grid_columnconfigure(0, weight=1)
-        top = ctk.CTkFrame(right, fg_color="transparent", height=48)
-        top.grid(row=0, column=0, sticky="ew", padx=22, pady=(14, 0))
-        ctk.CTkLabel(top, text="Чат", font=ctk.CTkFont(size=16, weight="bold"), text_color=TXT).pack(side="left")
+        tabs = ctk.CTkTabview(right, fg_color=BG, corner_radius=14, segmented_button_fg_color=PANEL,
+                              segmented_button_selected_color=ACC_D, segmented_button_selected_hover_color=ACC,
+                              segmented_button_unselected_color=PANEL, segmented_button_unselected_hover_color=PANEL2)
+        tabs.grid(row=0, column=0, sticky="nsew", padx=12, pady=(10, 4))
+        self.tabs = tabs
+        chat_tab = tabs.add("💬  Чат ИИ")
+        flash_tab = tabs.add("🛠  Прошивка")
+        chat_tab.grid_rowconfigure(1, weight=1)
+        chat_tab.grid_columnconfigure(0, weight=1)
+
+        top = ctk.CTkFrame(chat_tab, fg_color="transparent", height=24)
+        top.grid(row=0, column=0, sticky="ew", padx=10, pady=(4, 0))
         self.top_status = ctk.CTkLabel(top, text="", font=self.f_small, text_color=MUTE)
         self.top_status.pack(side="right")
 
-        self.chat = ctk.CTkScrollableFrame(right, fg_color=BG, corner_radius=0)
-        self.chat.grid(row=1, column=0, sticky="nsew", padx=(10, 6), pady=6)
+        self.chat = ctk.CTkScrollableFrame(chat_tab, fg_color=BG, corner_radius=0)
+        self.chat.grid(row=1, column=0, sticky="nsew", padx=(2, 2), pady=4)
 
-        bar = ctk.CTkFrame(right, fg_color=PANEL, corner_radius=16, border_width=1, border_color=BORDER)
-        bar.grid(row=2, column=0, sticky="ew", padx=22, pady=(4, 18))
+        bar = ctk.CTkFrame(chat_tab, fg_color=PANEL, corner_radius=16, border_width=1, border_color=BORDER)
+        bar.grid(row=2, column=0, sticky="ew", padx=10, pady=(4, 8))
         bar.grid_columnconfigure(0, weight=1)
         self.entry = ctk.CTkTextbox(bar, height=64, fg_color="transparent", font=self.f_ui, text_color=TXT, wrap="word")
         self.entry.grid(row=0, column=0, sticky="ew", padx=(12, 4), pady=8)
@@ -641,6 +697,7 @@ class App(ctk.CTk):
         self.btn_send.pack()
         self.btn_stop = ctk.CTkButton(btns, text="Стоп", width=100, height=28, corner_radius=10, fg_color="#7f1d1d",
                                       hover_color="#b91c1c", command=self._on_stop)
+        self._build_flash(flash_tab)
 
     def _show_main(self):
         self.setup.pack_forget()
@@ -728,7 +785,7 @@ class App(ctk.CTk):
         if not text or self.busy:
             return "break"
         if not self.client:
-            self.add_msg("err", "API не настроен.")
+            self.add_msg("sys", "ИИ не подключён. Работайте во вкладке «Прошивка» или добавьте API в «Настройках API».")
             return "break"
         self.entry.delete("1.0", "end")
         self.add_msg("user", text)
@@ -778,8 +835,28 @@ class App(ctk.CTk):
             _, title, text, danger, box, ev = it
             box["ok"] = Modal(self, title, text, "Выполнить" if danger else "Да", "Отклонить", danger).show()
             ev.set()
+        elif k == "flog":
+            self.fl_log.configure(state="normal")
+            self.fl_log.insert("end", it[1] + "\n")
+            if int(self.fl_log.index("end-1c").split(".")[0]) > 3000:
+                self.fl_log.delete("1.0", "1000.0")
+            self.fl_log.see("end")
+            self.fl_log.configure(state="disabled")
+        elif k == "fbusy":
+            if it[1]:
+                self.fl_bar.pack(fill="x", padx=12, before=self.fl_log)
+                self.fl_bar.start()
+                self.fl_stop_btn.pack(side="right", padx=(0, 8))
+                self.fl_state.configure(text="Выполняется…")
+            else:
+                self.fl_bar.stop()
+                self.fl_bar.pack_forget()
+                self.fl_stop_btn.pack_forget()
+                self.fl_state.configure(text="")
         elif k == "setup_ok":
             self.client = it[1]
+            self.cfg["model"] = it[3]
+            self.cfg["no_ai"] = False
             self.cfg["verified"] = True
             save_cfg(self.cfg)
             self.btn_save.configure(state="normal", text="Сохранить и проверить")
@@ -854,6 +931,243 @@ class App(ctk.CTk):
         code, out = run_admin('pnputil /add-driver "%s" /install' % res)
         return code == 0, "pnputil код %s\n%s" % (code, out)
 
+    # ── вкладка «Прошивка» (работает без ИИ) ──
+    def _build_flash(self, parent):
+        parent.grid_rowconfigure(0, weight=1)
+        parent.grid_columnconfigure(0, weight=1)
+        sc = ctk.CTkScrollableFrame(parent, fg_color=BG, corner_radius=0)
+        sc.grid(row=0, column=0, sticky="nsew", padx=2, pady=(4, 2))
+
+        def section(title, hint=""):
+            f = ctk.CTkFrame(sc, fg_color=PANEL, corner_radius=14, border_width=1, border_color=BORDER)
+            f.pack(fill="x", padx=4, pady=5)
+            ctk.CTkLabel(f, text=title, font=self.f_bold, text_color=TXT, anchor="w").pack(fill="x", padx=14, pady=(10, 0))
+            if hint:
+                ctk.CTkLabel(f, text=hint, font=self.f_small, text_color=MUTE, anchor="w", justify="left",
+                             wraplength=640).pack(fill="x", padx=14)
+            body = ctk.CTkFrame(f, fg_color="transparent")
+            body.pack(fill="x", padx=10, pady=(6, 10))
+            return body
+
+        def btns(body, items, cols=3):
+            for i, (t, c, col) in enumerate(items):
+                ctk.CTkButton(body, text=t, command=c, height=32, corner_radius=9, fg_color=col, font=self.f_small,
+                              hover_color="#b91c1c" if col == DNG else BORDER, text_color=TXT
+                              ).grid(row=i // cols, column=i % cols, padx=4, pady=4, sticky="ew")
+            for c in range(cols):
+                body.grid_columnconfigure(c, weight=1)
+
+        def entry_row(body, row, label, browse_types=None):
+            ctk.CTkLabel(body, text=label, font=self.f_small, text_color=MUTE, anchor="w", width=90).grid(row=row, column=0, padx=4, pady=4, sticky="w")
+            e = ctk.CTkEntry(body, height=32, corner_radius=9, fg_color=PANEL2, border_color=BORDER)
+            e.grid(row=row, column=1, padx=4, pady=4, sticky="ew")
+            if browse_types:
+                ctk.CTkButton(body, text="Выбрать…", width=90, height=32, corner_radius=9, fg_color=PANEL2, hover_color=BORDER,
+                              font=self.f_small, command=lambda: self.fl_browse(e, browse_types)).grid(row=row, column=2, padx=4, pady=4)
+            body.grid_columnconfigure(1, weight=1)
+            return e
+
+        IMG = [("Образы и архивы", "*.img *.bin *.mbn *.elf *.zip"), ("Все файлы", "*.*")]
+        APK = [("APK", "*.apk"), ("Все файлы", "*.*")]
+        ZIP = [("ZIP", "*.zip"), ("Все файлы", "*.*")]
+        ANY = [("Все файлы", "*.*")]
+
+        hint = ctk.CTkLabel(sc, text="Эта вкладка работает без ИИ и без API — это ручной режим прошивки через adb/fastboot. "
+                                     "Samsung в режиме Download использует протокол Odin (не fastboot) — для него нужен Odin/Heimdall.",
+                            font=self.f_small, text_color=YEL, anchor="w", justify="left", wraplength=700)
+        hint.pack(fill="x", padx=10, pady=(4, 2))
+
+        b = section("Перезагрузка")
+        btns(b, [("В систему (ADB)", lambda: self.fl_run([["adb", "reboot"]]), PANEL2),
+                 ("В Recovery", lambda: self.fl_run([["adb", "reboot", "recovery"]]), PANEL2),
+                 ("В Bootloader", lambda: self.fl_run([["adb", "reboot", "bootloader"]]), PANEL2),
+                 ("В fastbootd", lambda: self.fl_run([["adb", "reboot", "fastboot"]]), PANEL2),
+                 ("Fastboot → система", lambda: self.fl_run([["fastboot", "reboot"]]), PANEL2),
+                 ("Fastboot → Recovery", lambda: self.fl_run([["fastboot", "reboot", "recovery"]]), PANEL2)])
+
+        b = section("Информация об устройстве")
+        props = ["ro.product.model", "ro.product.device", "ro.build.version.release", "ro.boot.slot_suffix",
+                 "ro.boot.verifiedbootstate", "ro.boot.flash.locked"]
+        btns(b, [("Инфо через ADB", lambda: self.fl_run([["adb", "shell", "getprop", p] for p in props]), PANEL2),
+                 ("fastboot getvar all", lambda: self.fl_run([["fastboot", "getvar", "all"]]), PANEL2),
+                 ("Список устройств", lambda: self.fl_run([["adb", "devices", "-l"], ["fastboot", "devices"]]), PANEL2)])
+
+        b = section("Прошивка раздела (fastboot flash)",
+                    "Укажите раздел и образ. Перед прошивкой сверьте кодовое имя устройства и совместимость образа.")
+        ctk.CTkLabel(b, text="Раздел", font=self.f_small, text_color=MUTE, anchor="w", width=90).grid(row=0, column=0, padx=4, pady=4, sticky="w")
+        self.fl_part = ctk.CTkComboBox(b, values=["boot", "init_boot", "vendor_boot", "recovery", "dtbo", "vbmeta",
+                                                  "system", "vendor", "product", "super", "userdata"],
+                                       height=32, corner_radius=9, fg_color=PANEL2, border_color=BORDER, button_color=BORDER)
+        self.fl_part.set("boot")
+        self.fl_part.grid(row=0, column=1, padx=4, pady=4, sticky="ew")
+        self.fl_file = entry_row(b, 1, "Файл образа", IMG)
+        ctk.CTkLabel(b, text="Слот A/B", font=self.f_small, text_color=MUTE, anchor="w", width=90).grid(row=2, column=0, padx=4, pady=4, sticky="w")
+        self.fl_slot = ctk.CTkOptionMenu(b, values=["по умолчанию", "a", "b", "all"], height=32, corner_radius=9,
+                                         fg_color=PANEL2, button_color=BORDER, button_hover_color=ACC_D)
+        self.fl_slot.grid(row=2, column=1, padx=4, pady=4, sticky="w")
+        self.fl_vb = ctk.CTkCheckBox(b, text="Отключить verity/verification (для vbmeta)", font=self.f_small,
+                                     fg_color=ACC_D, hover_color=ACC)
+        self.fl_vb.grid(row=3, column=1, padx=4, pady=4, sticky="w")
+        row = ctk.CTkFrame(b, fg_color="transparent")
+        row.grid(row=4, column=0, columnspan=3, sticky="ew")
+        btns(row, [("⚡ Прошить раздел", self.fl_flash, DNG), ("Загрузить образ без записи (fastboot boot)", self.fl_boot, PANEL2)], 2)
+
+        b = section("Bootloader", "Разблокировка/блокировка СТИРАЕТ все данные. Метод зависит от производителя.")
+        ctk.CTkLabel(b, text="Метод", font=self.f_small, text_color=MUTE, anchor="w", width=90).grid(row=0, column=0, padx=4, pady=4, sticky="w")
+        self.fl_unl = ctk.CTkOptionMenu(b, values=["flashing unlock", "oem unlock"], height=32, corner_radius=9,
+                                        fg_color=PANEL2, button_color=BORDER, button_hover_color=ACC_D)
+        self.fl_unl.grid(row=0, column=1, padx=4, pady=4, sticky="w")
+        row = ctk.CTkFrame(b, fg_color="transparent")
+        row.grid(row=1, column=0, columnspan=3, sticky="ew")
+        btns(row, [("🔓 Разблокировать", lambda: self.fl_run([["fastboot"] + self.fl_unl.get().split()],
+                    "Разблокировка загрузчика сотрёт ВСЕ данные на устройстве."), DNG),
+                   ("🔒 Заблокировать", lambda: self.fl_run([["fastboot"] + self.fl_unl.get().replace("unlock", "lock").split()],
+                    "Блокировка загрузчика с модифицированной прошивкой может «окирпичить» устройство и сотрёт данные."), DNG)], 2)
+
+        b = section("Очистка (ОПАСНО)")
+        btns(b, [("Стереть данные (fastboot -w)", lambda: self.fl_run([["fastboot", "-w"]], "Будут стёрты userdata и cache."), DNG),
+                 ("fastboot erase userdata", lambda: self.fl_run([["fastboot", "erase", "userdata"]], "Будет стёрт раздел userdata."), DNG)], 2)
+
+        b = section("ADB: установка и файлы")
+        self.fl_file2 = entry_row(b, 0, "Файл", ANY)
+        row = ctk.CTkFrame(b, fg_color="transparent")
+        row.grid(row=1, column=0, columnspan=3, sticky="ew")
+        btns(row, [("Установить APK", lambda: self.fl_with_file(lambda p: [["adb", "install", "-r", p]]), PANEL2),
+                   ("Sideload ZIP (recovery)", lambda: self.fl_with_file(lambda p: [["adb", "sideload", p]],
+                    "Sideload ставит ZIP из режима Recovery → Apply update from ADB."), DNG),
+                   ("Скопировать в /sdcard/Download", lambda: self.fl_with_file(lambda p: [["adb", "push", p, "/sdcard/Download/"]]), PANEL2)])
+
+        b = section("Своя команда", "Начните с adb или fastboot, например:  fastboot getvar current-slot")
+        self.fl_cmd = entry_row(b, 0, "Команда")
+        self.fl_cmd.bind("<Return>", lambda e: self.fl_custom())
+        ctk.CTkButton(b, text="Выполнить", width=90, height=32, corner_radius=9, fg_color=ACC_D, hover_color=ACC,
+                      font=self.f_small, command=self.fl_custom).grid(row=0, column=2, padx=4, pady=4)
+
+        logf = ctk.CTkFrame(parent, fg_color=PANEL, corner_radius=14, border_width=1, border_color=BORDER)
+        logf.grid(row=1, column=0, sticky="ew", padx=6, pady=(4, 6))
+        hdr = ctk.CTkFrame(logf, fg_color="transparent")
+        hdr.pack(fill="x", padx=12, pady=(8, 0))
+        ctk.CTkLabel(hdr, text="Журнал", font=self.f_bold, text_color=TXT).pack(side="left")
+        self.fl_state = ctk.CTkLabel(hdr, text="", font=self.f_small, text_color=MUTE)
+        self.fl_state.pack(side="left", padx=10)
+        ctk.CTkButton(hdr, text="Очистить", width=80, height=24, fg_color=PANEL2, hover_color=BORDER, font=self.f_small,
+                      command=self.fl_clear).pack(side="right")
+        self.fl_stop_btn = ctk.CTkButton(hdr, text="Стоп", width=70, height=24, fg_color="#7f1d1d", hover_color="#b91c1c",
+                                         font=self.f_small, command=self.fl_stop)
+        self.fl_bar = ctk.CTkProgressBar(logf, mode="indeterminate", height=4, progress_color=ACC)
+        self.fl_log = ctk.CTkTextbox(logf, height=170, font=self.f_mono, fg_color="#07090d", text_color="#c9d1d9", wrap="word")
+        self.fl_log.pack(fill="x", padx=10, pady=(6, 10))
+        self.fl_log.configure(state="disabled")
+
+    def flog(self, text):
+        self.q.put(("flog", text))
+
+    def fl_clear(self):
+        self.fl_log.configure(state="normal")
+        self.fl_log.delete("1.0", "end")
+        self.fl_log.configure(state="disabled")
+
+    def fl_stop(self):
+        p = self.fl_proc
+        if p and p.poll() is None:
+            try:
+                p.terminate()
+                self.flog("⛔ Остановлено пользователем.")
+            except Exception:
+                pass
+
+    def fl_browse(self, entry, types):
+        p = filedialog.askopenfilename(filetypes=types)
+        if p:
+            entry.delete(0, "end")
+            entry.insert(0, p)
+
+    def fl_with_file(self, make, danger=None):
+        p = self.fl_file2.get().strip().strip('"')
+        if not os.path.isfile(p):
+            self.flog("❌ Файл не найден: %s" % (p or "(не выбран)"))
+            return
+        self.fl_run(make(p), danger)
+
+    def fl_flash(self):
+        part = self.fl_part.get().strip()
+        path = self.fl_file.get().strip().strip('"')
+        if not re.fullmatch(r"[A-Za-z0-9_\-]+", part):
+            self.flog("❌ Неверное имя раздела.")
+            return
+        if not os.path.isfile(path):
+            self.flog("❌ Файл образа не найден: %s" % (path or "(не выбран)"))
+            return
+        args = ["fastboot"]
+        slot = self.fl_slot.get()
+        if slot in ("a", "b", "all"):
+            args += ["--slot", slot]
+        if self.fl_vb.get():
+            args += ["--disable-verity", "--disable-verification"]
+        args += ["flash", part, path]
+        self.fl_run([args], "Раздел: %s\nФайл: %s\nСлот: %s" % (part, path, slot))
+
+    def fl_boot(self):
+        path = self.fl_file.get().strip().strip('"')
+        if not os.path.isfile(path):
+            self.flog("❌ Файл образа не найден: %s" % (path or "(не выбран)"))
+            return
+        self.fl_run([["fastboot", "boot", path]])
+
+    def fl_custom(self):
+        raw = self.fl_cmd.get().strip()
+        if not raw:
+            return
+        try:
+            parts = shlex.split(raw, posix=not IS_WIN)
+            parts = [x[1:-1] if len(x) > 1 and x[0] == x[-1] and x[0] in "\"'" else x for x in parts]
+        except Exception as e:
+            self.flog("❌ Не удалось разобрать команду: %s" % e)
+            return
+        if not parts or parts[0].lower() not in ("adb", "fastboot"):
+            self.flog("❌ Команда должна начинаться с adb или fastboot.")
+            return
+        parts[0] = parts[0].lower()
+        self.fl_run([parts], ("Команда: " + raw) if DANGEROUS.search(raw) else None)
+
+    def fl_run(self, cmds, danger=None):
+        if self.fl_busy:
+            self.flog("⏳ Дождитесь завершения текущей операции.")
+            return
+        if danger and not Modal(self, "Подтвердите действие", danger + "\n\n" + WARNING_SHORT,
+                                "Выполнить", "Отмена", danger=True).show():
+            self.flog("Отменено пользователем.")
+            return
+        self.fl_busy = True
+        self.q.put(("fbusy", True))
+        threading.Thread(target=self._fl_worker, args=(cmds,), daemon=True).start()
+
+    def _fl_worker(self, cmds):
+        try:
+            for c in cmds:
+                tool = find_tool(c[0])
+                if not tool:
+                    self.flog("❌ %s не найден. Нажмите «Скачать platform-tools» в боковой панели." % c[0])
+                    break
+                shown = " ".join('"%s"' % a if " " in a else a for a in c)
+                self.flog("$ " + shown)
+                log_action("FLASH-TAB: " + shown)
+                try:
+                    p = subprocess.Popen([tool] + c[1:], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                         stdin=subprocess.DEVNULL, creationflags=NOWIN, env=os.environ.copy())
+                except Exception as e:
+                    self.flog("❌ Ошибка запуска: %s" % e)
+                    break
+                self.fl_proc = p
+                for raw in iter(p.stdout.readline, b""):
+                    self.flog(decode(raw).rstrip())
+                p.wait()
+                self.flog("[код возврата: %s]" % p.returncode)
+        finally:
+            self.fl_proc = None
+            self.fl_busy = False
+            self.q.put(("fbusy", False))
+
     # ── ИИ-агент ──
     def system_prompt(self, text_mode):
         s = (
@@ -906,7 +1220,18 @@ class App(ctk.CTk):
                 try:
                     resp = self.client.chat.completions.create(**kwargs)
                 except Exception as e:
-                    if use_tools and any(w in str(e).lower() for w in ("tool", "function")):
+                    en = type(e).__name__
+                    if en in ("BadRequestError", "NotFoundError") and not self._redetected:
+                        self._redetected = True
+                        self.ui("agent", "Подбираю модель…")
+                        m, _t, _err = find_working_model(self.client, self.cfg["base_url"], self.cfg.get("model", ""),
+                                                         [{"role": "user", "content": "ping"}], 20)
+                        if m and m != self.cfg.get("model"):
+                            self.cfg["model"] = m
+                            save_cfg(self.cfg)
+                            self.ui("sys", "Модель подобрана автоматически: " + m)
+                            continue
+                    if use_tools and (en == "BadRequestError" or any(w in str(e).lower() for w in ("tool", "function"))):
                         self.use_tools = False
                         self.ui("sys", "Модель не поддерживает tool-calling — перехожу на текстовый режим команд.")
                         continue
